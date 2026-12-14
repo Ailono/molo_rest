@@ -2577,7 +2577,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin';
 function adminAuth(req, res, next) {
   const user = basicAuth(req);
   if (!user || user.name !== ADMIN_LOGIN || user.pass !== ADMIN_PASSWORD) {
-    res.set('WWW-Authenticate', 'Basic realm="Molo Admin"');
+    if (req.path !== '/api/admin/check') res.set('WWW-Authenticate', 'Basic realm="Molo Admin"');
     return res.status(401).send('Требуется авторизация');
   }
   return next();
