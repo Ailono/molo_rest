@@ -3081,24 +3081,98 @@ app.post('/api/payment/webhook', async (req, res) => {
   return res.status(400).json({ error: 'payment_operation_id or session_id required' });
 });
 
-// Image upload → Cloudinary
+// Public dish photos. Keep binary data out of the menu response.
+function dishPhotoType(b) {
+  if (b.length < 16) return null;
+  if (b.readUIntBE(0, 3) === 0xffd8ff) return 'image/jpeg';
+  if (b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return 'image/png';
+  if (/^GIF8[79]a/.test(b.toString('latin1', 0, 6))) return 'image/gif';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+app.get('/menu-photos/:id', async (req, res) => {
+  const { id } = req.params;
+  if (!/^[a-f0-9]{64}$/.test(id)) return res.sendStatus(404);
+  try {
+    const { rows } = await pool.query('SELECT content FROM menu_photos WHERE id = $1', [id]);
+    const data = rows[0]?.content;
+    const type = data && dishPhotoType(data);
+    if (!type) return res.sendStatus(404);
+    res.set({
+      'Content-Type': type,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox"
+    }).send(data);
+  } catch (e) {
+    if (e.code === '42P01') return res.sendStatus(404);
+    res.sendStatus(503);
+  }
+});
+
+// A failed cloud upload must not lose the photo on the next deployment.
+let photoTableReady;
+async function saveDishPhoto(data) {
+  if (!photoTableReady) {
+    photoTableReady = pool.query('CREATE TABLE IF NOT EXISTS menu_photos (id TEXT PRIMARY KEY, content BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())')
+      .catch(e => { photoTableReady = null; throw e; });
+  }
+  await photoTableReady;
+  const id = require('node:crypto').createHash('sha256').update(data).digest('hex');
+  await pool.query('INSERT INTO menu_photos (id, content) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [id, data]);
+  return '/menu-photos/' + id;
+}
+
+function uploadCloudPhoto(data) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder: 'molo-menu', resource_type: 'image', timeout: 10000 },
+      (error, result) => {
+        if (error || !result?.secure_url) return reject(error || new Error('Missing URL'));
+        resolve(result.secure_url);
+      }
+    );
+    stream.on('error', reject);
+    stream.end(data);
+  });
+}
+
 app.post('/api/upload', adminAuth, (req, res) => {
-  upload.single('image')(req, res, (err) => {
+  upload.single('image')(req, res, async (err) => {
     if (err) {
       const msg = err.code === 'LIMIT_FILE_SIZE'
         ? 'Файл слишком большой (максимум 20MB)'
-        : err.message || 'Ошибка загрузки';
+        : 'Выберите фото в формате JPG, PNG, WebP или GIF';
       return res.status(400).json({ error: msg });
     }
     if (!req.file) return res.status(400).json({ error: 'Файл не загружен' });
-    const stream = cloudinary.uploader.upload_stream(
-      { folder: 'molo-menu', resource_type: 'image' },
-      (error, result) => {
-        if (error) return res.status(500).json({ error: 'Ошибка загрузки в Cloudinary' });
-        res.json({ url: result.secure_url });
+    const data = req.file.buffer;
+    if (!dishPhotoType(data)) return res.status(400).json({ error: 'Проверьте файл. Нужен JPG, PNG, WebP или GIF.' });
+    try {
+      let timer;
+      try {
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), 12000);
+        });
+        const url = await Promise.race([uploadCloudPhoto(data), deadline]);
+        return res.json({ url });
+      } finally {
+        clearTimeout(timer);
       }
-    );
-    stream.end(req.file.buffer);
+    } catch (e) {
+      // Never log the full SDK error, signatures or request parameters.
+      const msg = String(e?.message || e?.error?.message || '');
+      const reason = msg.match(/invalid signature|unknown api key|invalid api key|invalid cloud name|cloud name is disabled|must supply api_secret|file size too large|invalid image|timed? ?out|quota|rate limit|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|not allowed|disabled|blocked/i);
+      console.warn('menu-photo cloud fallback', Number(e?.http_code) || 0, reason?.[0] || 'other');
+    }
+    try {
+      const url = await saveDishPhoto(data);
+      return res.json({ url });
+    } catch (e) {
+      console.error('menu-photo storage failed', /^[A-Z0-9]{5}$/.test(e.code) ? e.code : 'storage');
+      return res.status(503).json({ error: 'Не удалось сохранить фото. Попробуйте ещё раз позже.' });
+    }
   });
 });
 
